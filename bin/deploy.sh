@@ -34,6 +34,7 @@
 #   deploy.sh production            # deployt origin/main
 #   deploy.sh staging               # deployt origin/development
 #   deploy.sh staging feature/xyz   # deployt einen beliebigen Branch/Tag/SHA
+#                                   # von origin - nie einen nur lokalen Branch
 #   deploy.sh production --dry-run  # zeigt nur, was passieren würde
 #
 # Ablauf (die Reihenfolge ist Absicht):
@@ -261,14 +262,63 @@ rollback() {
 }
 
 # ── 1. Code holen ────────────────────────────────────────────────────────────
+# Gebaut wird IMMER der Stand von origin, nie ein lokaler Branch. Der Checkout
+# ist detached, ein lokaler Branch wird deshalb nie nachgefuehrt und zeigt auf
+# den Commit, mit dem er einmal angelegt wurde.
+#
+# Frueher stand hier:
+#   git checkout --detach "origin/$GIT_REF" 2>/dev/null || git checkout --detach "$GIT_REF"
+# Scheiterte der erste Checkout (z.B. weil eine versionierte Datei im Checkout
+# lokal veraendert war und der neue Commit dieselbe Datei aenderte), verschwand
+# die Fehlermeldung, und der zweite wechselte auf den lokalen Branch gleichen
+# Namens. Der Deploy baute diesen wochenalten Stand und meldete Erfolg.
+# Genau so passiert.
+#
+# Deshalb: erst klaeren, WELCHER Commit gemeint ist, dann genau diesen
+# auschecken. Scheitert einer der beiden Schritte, bricht der Deploy ab. Bis
+# hierher wurde nichts gesichert, gebaut oder gestartet - die laufende Version
+# bleibt unberuehrt, ein Rollback ist nicht noetig.
+
+# Gibt den Commit zu einem Ref aus: Branch auf origin, sonst Tag, sonst Commit.
+# Ein Name, den es nur als lokalen Branch gibt, ist kein gueltiges Ziel.
+resolve_target() {
+    local ref="$1"
+    git rev-parse --verify --quiet "refs/remotes/origin/$ref^{commit}" && return 0
+    git rev-parse --verify --quiet "refs/tags/$ref^{commit}" && return 0
+    git show-ref --verify --quiet "refs/heads/$ref" && return 1
+    git rev-parse --verify --quiet "$ref^{commit}"
+}
+
 log "Code holen ($GIT_REF)"
 if [ "$DRY_RUN" = "1" ]; then
     echo "   [dry-run] git fetch + checkout $GIT_REF"
     NEW_TAG="dryrun"
 else
     git fetch --prune --tags origin
-    git checkout --detach "origin/$GIT_REF" 2>/dev/null || git checkout --detach "$GIT_REF"
+    if ! TARGET_SHA="$(resolve_target "$GIT_REF")"; then
+        fail "'$GIT_REF' gibt es auf origin nicht - weder als Branch noch als Tag oder Commit."
+        fail "Ein Branch, der nur lokal im Checkout existiert, wird nicht deployt."
+        exit 1
+    fi
+    if ! git checkout --detach "$TARGET_SHA"; then
+        fail "Auschecken von $GIT_REF (${TARGET_SHA:0:7}) gescheitert - Deploy abgebrochen."
+        fail "Es wurde nichts gebaut oder gestartet, die bisherige Version laeuft weiter."
+        fail "Meist stehen lokale Aenderungen an versionierten Dateien im Weg:"
+        fail "  cd $APP_DIR && git status --short --untracked-files=no"
+        exit 1
+    fi
     NEW_TAG="$(git rev-parse --short HEAD)"
+
+    # Lokale Aenderungen an versionierten Dateien haben den Checkout diesmal
+    # nicht verhindert, tun es aber, sobald ein Commit dieselbe Datei aendert.
+    # Bewusst nur eine Warnung: ein Abbruch wuerde jeden Deploy blockieren.
+    LOCAL_CHANGES="$(git status --porcelain --untracked-files=no)"
+    if [ -n "$LOCAL_CHANGES" ]; then
+        warn "Im Checkout sind versionierte Dateien lokal veraendert (sie werden mitgebaut):"
+        echo "$LOCAL_CHANGES" | sed 's/^/      /' >&2
+        warn "Aendert ein spaeterer Commit eine dieser Dateien, bricht der Deploy hier ab."
+        warn "Serverspezifisches gehoert in die .env oder in eine nicht versionierte Datei."
+    fi
 fi
 export IMAGE_TAG="$NEW_TAG"
 echo "    Neuer Image-Tag:  $NEW_TAG"
