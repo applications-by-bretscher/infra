@@ -16,6 +16,15 @@
 # MIGRATE_CMD= (leer) - dann entfaellt auch das Backup. Sobald ein MIGRATE_CMD
 # gesetzt ist, bleibt das Backup Pflicht.
 #
+# Gesichert wird MySQL (mysql://...) oder PostgreSQL (postgres://...,
+# postgresql://..., auch postgresql+psycopg://...) - das Schema der DATABASE_URL
+# entscheidet. Eine PostgreSQL-Datenbank im App-Stack muss dafuer im Netz "edge"
+# unter einem eindeutigen Alias erreichbar sein, und DATABASE_URL nennt diesen
+# Alias als Host (siehe docs/referenz/konventionen.md). Optional in der .env:
+#   PG_DUMP_IMAGE                      (Default "postgres:16-alpine"; die
+#                                       Hauptversion darf nicht aelter sein als
+#                                       die des Datenbank-Servers)
+#
 # Plattform-Werte kommen dagegen aus /srv/infra/.env, NICHT aus der App:
 #   EDGE_HTTP_PORT                     (optional, Default 8080)
 #
@@ -166,6 +175,12 @@ EDGE_HTTP_PORT="${EDGE_HTTP_PORT:-8080}"
 # mit MIGRATE_CMD="" abschalten.
 MIGRATE_CMD="${MIGRATE_CMD-npx prisma migrate deploy}"
 
+# Image, aus dem pg_dump laeuft (nur bei PostgreSQL). pg_dump verweigert einen
+# Server mit NEUERER Hauptversion - dann hier nachziehen. Bewusst nicht "latest":
+# ein Dump aus einer neueren Hauptversion laesst sich nicht immer in die aeltere
+# zurueckspielen.
+PG_DUMP_IMAGE="${PG_DUMP_IMAGE:-postgres:16-alpine}"
+
 BACKEND_ENV="$APP_DIR/$BACKEND_DIR/.env"
 [ -f "$BACKEND_ENV" ] || {
     fail "Es fehlt $BACKEND_ENV (DATABASE_URL, Secrets)."
@@ -255,8 +270,15 @@ rollback() {
         warn "Falls die Datenbank durch eine Migration beschaedigt wurde, kann sie so"
         warn "zurueckgespielt werden (VORSICHT: verwirft alle Daten seit dem Backup):"
         echo "  gunzip -c '$BACKUP_FILE' \\"
-        echo "    | docker run --rm -i --network edge -e MYSQL_PWD='<passwort>' mysql:8.0 \\"
-        echo "      mysql -h '${DB_HOST:-<db-host>}' -P '${DB_PORT:-3306}' -u '${DB_USER:-<db-user>}' '${DB_NAME:-<db-name>}'"
+        if [ "${DB_KIND:-mysql}" = "postgres" ]; then
+            echo "    | docker run --rm -i --network edge -e PGPASSWORD='<passwort>' $PG_DUMP_IMAGE \\"
+            echo "      psql -v ON_ERROR_STOP=1 -h '${DB_HOST:-<db-host>}' -p '${DB_PORT:-5432}' -U '${DB_USER:-<db-user>}' '${DB_NAME:-<db-name>}'"
+            warn "Der Dump loescht und ersetzt, was er enthaelt. Tabellen, die erst die"
+            warn "gescheiterte Migration angelegt hat, bleiben stehen - sie von Hand entfernen."
+        else
+            echo "    | docker run --rm -i --network edge -e MYSQL_PWD='<passwort>' mysql:8.0 \\"
+            echo "      mysql -h '${DB_HOST:-<db-host>}' -P '${DB_PORT:-3306}' -u '${DB_USER:-<db-user>}' '${DB_NAME:-<db-name>}'"
+        fi
         warn "Das Passwort steht in $BACKEND_ENV (DATABASE_URL)."
     fi
 }
@@ -344,7 +366,7 @@ if [ -z "$DB_URL" ] && [ -z "$MIGRATE_CMD" ]; then
     log "Datenbank-Backup uebersprungen (keine DATABASE_URL und kein MIGRATE_CMD)"
 elif [ "$DRY_RUN" = "1" ]; then
     log "Datenbank sichern (vor allen Migrationen)"
-    echo "   [dry-run] mysqldump -> $BACKUP_DIR/${ENVIRONMENT}_<timestamp>.sql.gz"
+    echo "   [dry-run] mysqldump bzw. pg_dump -> $BACKUP_DIR/${ENVIRONMENT}_<timestamp>.sql.gz"
 else
     log "Datenbank sichern (vor allen Migrationen)"
     mkdir -p "$BACKUP_DIR"
@@ -360,7 +382,7 @@ else
     # (Das JS enthaelt bewusst KEINE einfachen Anfuehrungszeichen.)
     DB_INFO="$(
         docker run --rm -e DATABASE_URL="$DB_URL" node:20-bookworm-slim \
-            node -e 'const u=new URL(process.env.DATABASE_URL);process.stdout.write([u.hostname,u.port||"3306",decodeURIComponent(u.username),decodeURIComponent(u.password),u.pathname.replace(/^\//,"")].join("\n"))' \
+            node -e 'const u=new URL(process.env.DATABASE_URL);process.stdout.write([u.protocol,u.hostname,u.port,decodeURIComponent(u.username),decodeURIComponent(u.password),u.pathname.replace(/^\//,"")].join("\n"))' \
             2>/dev/null
     )" || DB_INFO=""
 
@@ -369,10 +391,20 @@ else
         # Passwort ausblenden, damit es nicht in Logs landet
         fail "Gefunden: $(printf '%s' "$DB_URL" | sed -E 's#(//[^:]*:)[^@]*@#\1***@#')"
         fail "Erwartet: mysql://benutzer:passwort@host:3306/datenbank"
+        fail "    oder: postgresql://benutzer:passwort@host:5432/datenbank"
         exit 1
     fi
 
-    { read -r DB_HOST; read -r DB_PORT; read -r DB_USER; read -r DB_PASS; read -r DB_NAME; } <<< "$DB_INFO"
+    { read -r DB_SCHEME; read -r DB_HOST; read -r DB_PORT; read -r DB_USER; read -r DB_PASS; read -r DB_NAME; } <<< "$DB_INFO"
+
+    # Das Schema entscheidet, womit gesichert wird. Alles, was nicht nach
+    # PostgreSQL aussieht, gilt wie bisher als MySQL.
+    case "$DB_SCHEME" in
+        postgres:|postgresql:|postgres+*|postgresql+*)
+            DB_KIND="postgres"; DUMP_TOOL="pg_dump";   DB_PORT="${DB_PORT:-5432}" ;;
+        *)
+            DB_KIND="mysql";    DUMP_TOOL="mysqldump"; DB_PORT="${DB_PORT:-3306}" ;;
+    esac
 
     if [ -z "$DB_HOST" ] || [ -z "$DB_NAME" ]; then
         fail "DATABASE_URL unvollstaendig (Host oder Datenbankname fehlt) - Deploy abgebrochen."
@@ -381,11 +413,24 @@ else
     BACKUP_FILE="$BACKUP_DIR/${ENVIRONMENT}_$(date +%Y%m%d-%H%M%S)_${NEW_TAG}.sql.gz"
     DUMP_ERR="$(mktemp)"
     # --network edge ist zwingend: die zentrale Datenbank ist nur dort unter dem
-    # Namen "mysql" erreichbar. Eine externe DB waere von hier ebenfalls erreichbar.
-    if docker run --rm --network edge -e MYSQL_PWD="$DB_PASS" mysql:8.0 \
-        mysqldump -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" \
-            --single-transaction --quick --no-tablespaces \
-            --set-gtid-purged=OFF "$DB_NAME" 2>"$DUMP_ERR" | gzip > "$BACKUP_FILE"
+    # Namen "mysql" erreichbar, eine PostgreSQL-Datenbank aus einem App-Stack
+    # unter ihrem Alias. Eine externe DB waere von hier ebenfalls erreichbar.
+    dump_database() {
+        if [ "$DB_KIND" = "postgres" ]; then
+            # --clean --if-exists: der Dump raeumt beim Zurueckspielen selbst ab,
+            # was er ersetzt. Ohne Eigentuemer und Rechte, damit er sich auch
+            # unter einem anderen Benutzer einspielen laesst.
+            docker run --rm --network edge -e PGPASSWORD="$DB_PASS" "$PG_DUMP_IMAGE" \
+                pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" \
+                    --no-owner --no-privileges --clean --if-exists "$DB_NAME"
+        else
+            docker run --rm --network edge -e MYSQL_PWD="$DB_PASS" mysql:8.0 \
+                mysqldump -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" \
+                    --single-transaction --quick --no-tablespaces \
+                    --set-gtid-purged=OFF "$DB_NAME"
+        fi
+    }
+    if dump_database 2>"$DUMP_ERR" | gzip > "$BACKUP_FILE"
     then
         rm -f "$DUMP_ERR"
         ok "Backup: $BACKUP_FILE ($(du -h "$BACKUP_FILE" | cut -f1))"
@@ -395,9 +440,9 @@ else
         rm -f "$BACKUP_FILE"; BACKUP_FILE=""
         fail "Backup fehlgeschlagen - Deploy abgebrochen (ohne Sicherung wird nicht migriert)."
         fail "Verbindung: $DB_USER@$DB_HOST:$DB_PORT/$DB_NAME"
-        # Meldung von mysqldump zeigen - ohne sie sucht man im Dunkeln
+        # Meldung des Sicherungsprogramms zeigen - ohne sie sucht man im Dunkeln
         if [ -s "$DUMP_ERR" ]; then
-            fail "mysqldump meldet:"
+            fail "$DUMP_TOOL meldet:"
             sed 's/^/      /' "$DUMP_ERR" >&2
         fi
         rm -f "$DUMP_ERR"
